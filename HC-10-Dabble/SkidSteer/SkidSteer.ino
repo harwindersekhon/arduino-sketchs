@@ -34,12 +34,12 @@
 /* ========= L298N: 2 BO motors in parallel per side ========= */
 // Left and right swapped?  -> swap these two groups.
 // One side runs backwards? -> swap that side's two IN pin numbers.
-#define L_EN  5
-#define L_IN1 8
-#define L_IN2 9
-#define R_EN  6
-#define R_IN1 10
-#define R_IN2 11
+#define L_EN  6
+#define L_IN1 10
+#define L_IN2 11
+#define R_EN  5
+#define R_IN1 8
+#define R_IN2 9
 
 /* ========= SENSORS ========= */
 #define VOLT_PIN A0
