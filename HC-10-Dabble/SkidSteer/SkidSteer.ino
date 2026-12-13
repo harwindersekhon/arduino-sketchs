@@ -2,7 +2,8 @@
  * 4WD skid-steer car
  *   Arduino Uno + HC-10 (Dabble GamePad) + L298N + 4x BO motors (2 per side)
  *   25V voltage sensor module (divide-by-5) on A0, ACS712-20A current sensor on A1
- *   2S 18650 pack (2S1P or 2S2P) through a 2S BMS
+ *   4S 18650 pack (4 cells in series, 16.8 V full) through a 4S BMS
+ *   HC-10 STATE pin -> D7, so the car stops if Bluetooth drops (see BT_STATE_PIN)
  *
  * Controls (Dabble GamePad, Digital or Joystick mode):
  *   Up / Down            forward / reverse
@@ -12,13 +13,15 @@
  *
  * Protection:
  *   - Speed is voltage-compensated, so it stays the same as the battery drains
- *   - Limp mode (reduced speed) when the battery is low
+ *   - Latched limp mode (reduced speed) once the battery stays low (power-cycle to reset)
  *   - Latched low-voltage cutoff (power-cycle to reset)
  *   - Stall cutoff: release all controls to re-arm
+ *   - Stops when the HC-10 STATE pin says Bluetooth is disconnected
  *   - Soft start and cut-to-zero before reversing
  *
- * LED 13: slow blink = battery low, fast blink = cutoff, solid = stall lock
- * Serial Monitor (9600): volts, amps, left/right PWM, every 500 ms
+ * LED 13: slow blink = limp mode, fast blink = cutoff, solid = stall lock
+ * Serial Monitor (9600): volts, amps, left/right PWM and any LIMP / CUTOFF /
+ *   STALL / NO LINK flags, every 500 ms
  */
 #define CUSTOM_SETTINGS
 #define INCLUDE_GAMEPAD_MODULE
@@ -27,9 +30,10 @@
 /* ========= HC-10 ========= */
 #define BT_RX 2
 #define BT_TX 3
-// HC-10 STATE pin (HIGH while connected). Set to e.g. 7 once wired, so the car
-// stops if Bluetooth drops while a button is held. -1 = not wired.
-#define BT_STATE_PIN -1
+// HC-10 STATE pin: steady HIGH while connected. Without this wire the car keeps
+// obeying the last button it received if Bluetooth drops. Unwired, the pull-up
+// reads HIGH and the car drives as if always connected. -1 = don't use a pin.
+#define BT_STATE_PIN 7
 
 /* ========= L298N: 2 BO motors in parallel per side ========= */
 // Left and right swapped?  -> swap these two groups.
@@ -47,28 +51,33 @@
 #define LED_PIN  13
 
 const float VREF        = 5.0;    // measure the Arduino 5V pin and put the real value here
-const float VDIV        = 5.0;    // 25V module divides by 5; fine-tune against a multimeter
+const float VDIV        = 6.29;   // nominally 5; this module measured: 15.76 V on meter, 12.53 read at 5.0
 const float ACS_V_PER_A = 0.100;  // ACS712-20A = 100 mV/A (5A: 0.185, 30A: 0.066)
 
 /* ========= TUNING ========= */
-const float V_LOW      = 7.0;     // 2S: limp mode below this (3.5 V/cell)
-const float V_CUTOFF   = 6.4;     // 2S: stop driving (3.2 V/cell under load)
-const float V_NO_BATT  = 3.0;     // below this the battery is off (USB only)
-const float L298_DROP  = 2.0;     // volts lost inside the L298N
-const float MOTOR_V    = 5.0;     // full-speed voltage at the motors (BO: 3-12 V)
-const float LIMP_SCALE = 0.6;     // speed in limp mode
-const float SPIN_SCALE = 0.7;     // power for spin turns (they draw near-stall current)
-const int   MIN_PWM    = 70;      // lowest PWM that still turns the wheels
-const int   RAMP_STEP  = 15;      // PWM added per loop -> full speed in ~250 ms
-const float I_STALL    = 3.0;     // amps, all motors: above spin-turn, below wall-push
+const float V_LOW       = 14.0;   // 4S: limp mode below this (3.5 V/cell)
+const float V_CUTOFF    = 12.8;   // 4S: stop driving (3.2 V/cell under load)
+const float V_NO_BATT   = 3.0;    // below this the battery is off (USB only)
+const float L298_DROP   = 2.0;    // volts lost inside the L298N
+const float MOTOR_V     = 5.0;    // full-speed voltage at the motors (BO: 3-12 V)
+const float MIN_MOTOR_V = 1.5;    // lowest voltage that still turns the wheels: raise it
+                                  // if the wheels hum without moving at the slowest speed
+const float LIMP_SCALE  = 0.6;    // speed in limp mode
+const float SPIN_SCALE  = 0.7;    // power for spin turns (they draw near-stall current)
+const byte  RAMP_LOOPS  = 10;     // soft start: loops from slowest to full speed (~250 ms)
+const float I_STALL     = 3.0;    // amps, all motors: above spin-turn, below wall-push
+                                  // (tune with the amps shown in the Serial Monitor)
 const unsigned long STALL_MS  = 250;
-const unsigned long CUTOFF_MS = 2000;
+const unsigned long LIMP_MS   = 2000;  // battery must stay below V_LOW this long
+const unsigned long CUTOFF_MS = 2000;  // battery must stay below V_CUTOFF this long
+const unsigned long LINK_MS   = 1500;  // STATE must stay HIGH this long: many HC-10/HM-10
+                                       // boards blink it (~500 ms) while disconnected
 #define LOOP_DELAY 20
 
 float acsZero, vBatt, iMotor = 0;
-bool cutoff = false, stallLock = false;
+bool limp = false, cutoff = false, stallLock = false, linkOk = false;
 int outL = 0, outR = 0;                    // signed PWM being applied, -255..255
-unsigned long lowSince = 0, stallSince = 0;
+unsigned long limpSince = 0, cutoffSince = 0, stallSince = 0, linkSince = 0;
 
 /* ================= SETUP ================= */
 void setup() {
@@ -79,7 +88,7 @@ void setup() {
   pinMode(R_EN, OUTPUT); pinMode(R_IN1, OUTPUT); pinMode(R_IN2, OUTPUT);
   pinMode(LED_PIN, OUTPUT);
 #if BT_STATE_PIN >= 0
-  pinMode(BT_STATE_PIN, INPUT);
+  pinMode(BT_STATE_PIN, INPUT_PULLUP);
 #endif
   setSide(L_EN, L_IN1, L_IN2, 0);
   setSide(R_EN, R_IN1, R_IN2, 0);
@@ -115,21 +124,28 @@ void loop() {
   bool driving = (l != 0 || r != 0);
 
   /* -------- 2. Protection -------- */
+  // Limp and cutoff latch: under load the voltage sags and recovers as the
+  // speed changes, so an unlatched limp mode would keep switching on and off
   bool battOn = vBatt > V_NO_BATT;
-  if (heldFor(battOn && vBatt < V_CUTOFF, lowSince, CUTOFF_MS)) cutoff = true;  // latched
+  if (heldFor(battOn && vBatt < V_LOW,    limpSince,   LIMP_MS))   limp = true;
+  if (heldFor(battOn && vBatt < V_CUTOFF, cutoffSince, CUTOFF_MS)) cutoff = true;
   if (heldFor(iMotor > I_STALL, stallSince, STALL_MS)) stallLock = true;
   if (!driving) stallLock = false;           // release the controls to re-arm
 
-  bool linkOk = true;
 #if BT_STATE_PIN >= 0
-  linkOk = digitalRead(BT_STATE_PIN) == HIGH;
+  // Only a steady HIGH counts as connected; any LOW stops the car at once
+  linkOk = heldFor(digitalRead(BT_STATE_PIN) == HIGH, linkSince, LINK_MS);
+#else
+  linkOk = true;
 #endif
   if (cutoff || stallLock || !linkOk) l = r = 0;
 
   /* -------- 3. Drive -------- */
-  int maxPwm = targetPWM();
-  outL = ramp(outL, toPwm(l, maxPwm));
-  outR = ramp(outR, toPwm(r, maxPwm));
+  int maxPwm = pwmFor(limp ? MOTOR_V * LIMP_SCALE : MOTOR_V);
+  int minPwm = min(pwmFor(MIN_MOTOR_V), maxPwm);
+  int step   = max(1, (maxPwm - minPwm) / RAMP_LOOPS);
+  outL = ramp(outL, toPwm(l, minPwm, maxPwm), minPwm, step);
+  outR = ramp(outR, toPwm(r, minPwm, maxPwm), minPwm, step);
   setSide(L_EN, L_IN1, L_IN2, outL);
   setSide(R_EN, R_IN1, R_IN2, outR);
 
@@ -162,27 +178,24 @@ bool heldFor(bool cond, unsigned long &since, unsigned long ms) {
 
 /* ================= MOTORS ================= */
 
-// PWM that puts MOTOR_V on the motors at the present battery voltage
-int targetPWM() {
+// PWM that puts `volts` on the motors at the present battery voltage
+int pwmFor(float volts) {
   float avail = vBatt - L298_DROP;
   if (avail < 1.0) return 0;
-  float pwm = MOTOR_V / avail * 255;
-  if (vBatt < V_LOW) pwm *= LIMP_SCALE;
-  return constrain((int)pwm, 0, 255);
+  return constrain((int)(volts / avail * 255), 0, 255);
 }
 
 // Demand -1..1 -> signed PWM, skipping the dead zone where BO motors don't turn
-int toPwm(float v, int maxPwm) {
+int toPwm(float v, int minPwm, int maxPwm) {
   if (fabs(v) < 0.1 || maxPwm == 0) return 0;
-  int lo = min(MIN_PWM, maxPwm);
-  int p = lo + fabs(v) * (maxPwm - lo);
+  int p = minPwm + fabs(v) * (maxPwm - minPwm);
   return v > 0 ? p : -p;
 }
 
 // Stop instantly, cut to zero before reversing, speed up gradually (soft start)
-int ramp(int out, int target) {
+int ramp(int out, int target, int minPwm, int step) {
   if (target == 0 || (long)out * target < 0) return 0;
-  int step = (out == 0) ? MIN_PWM : RAMP_STEP;     // start where the wheels begin to turn
+  if (out == 0) step = minPwm;                     // start where the wheels begin to turn
   if (target > 0) return min(out + step, target);
   return max(out - step, target);
 }
@@ -198,9 +211,9 @@ void setSide(byte en, byte inA, byte inB, int out) {
 
 void updateLed() {
   bool on = false;
-  if (stallLock)                                on = true;                     // solid
-  else if (cutoff)                              on = (millis() / 100) % 2;     // fast blink
-  else if (vBatt > V_NO_BATT && vBatt < V_LOW)  on = (millis() / 500) % 2;     // slow blink
+  if (stallLock)   on = true;                     // solid
+  else if (cutoff) on = (millis() / 100) % 2;     // fast blink
+  else if (limp)   on = (millis() / 500) % 2;     // slow blink
   digitalWrite(LED_PIN, on ? HIGH : LOW);
 }
 
@@ -212,7 +225,9 @@ void printTelemetry() {
   Serial.print(iMotor, 2); Serial.print(" A  L=");
   Serial.print(outL);      Serial.print(" R=");
   Serial.print(outR);
+  if (limp)      Serial.print("  LIMP");
   if (cutoff)    Serial.print("  CUTOFF");
   if (stallLock) Serial.print("  STALL");
+  if (!linkOk)   Serial.print("  NO LINK");
   Serial.println();
 }
