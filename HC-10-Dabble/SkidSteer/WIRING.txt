@@ -8,22 +8,24 @@ POWER PATH (thick wire: it carries all the motor current)
   Arduino GND                               ->  L298N GND   (common ground: required)
 
 L298N
-  ENA   <-  D6     left speed   (remove the ENA jumper)
-  IN1   <-  D10
-  IN2   <-  D11
-  IN3   <-  D8
-  IN4   <-  D9
-  ENB   <-  D5     right speed  (remove the ENB jumper)
+  ENA   <-  D5     left speed   (remove the ENA jumper)
+  IN1   <-  D8
+  IN2   <-  D9
+  IN3   <-  D10
+  IN4   <-  D11
+  ENB   <-  D6     right speed  (remove the ENB jumper)
   OUT1 + OUT2  ->  both left motors, in parallel
   OUT3 + OUT4  ->  both right motors, in parallel
   5V-EN jumper: leave fitted.  5V terminal: nothing connected.
+  Wired for the older sketch?  ENA/IN1/IN2 and ENB/IN3/IN4 have traded places.
 
 HC-10 Bluetooth
   VCC    <-  Arduino 5V   (board with a regulator, marked 3.6-6V; a bare module is 3.3V only)
   GND    <-  Arduino GND
   TXD    ->  D2
   RXD    <-  D3           (3.3 V input: best through a divider, D3 -> 1k -> RXD -> 2k -> GND)
-  STATE  ->  D7           (required: without it the car keeps driving if Bluetooth drops)
+  STATE  ->  D7           (required: it stops the car if Bluetooth drops. With this wire
+                           loose, D7 floats and the sketch can't tell if a phone is connected)
 
 ACS712-20A current sensor
   Screw terminals  in the battery + line (see POWER PATH); either way round
@@ -38,10 +40,13 @@ ACS712-20A current sensor
   -            ->  Arduino GND
   +            not connected
 
-STATUS LEDS  (pin -> 220 ohm resistor -> LED long leg;  LED short leg -> GND)
-  D13  battery   blinking = good, solid = needs charging, off = no battery reading
+LEDS  (pin -> 220-330 ohm resistor -> LED long leg;  LED short leg -> GND)
+  D13  status    solid = ready, slow blink = waiting for the phone,
+                 fast blink = fault or battery problem
                  (the Uno's own LED is on D13 too, so an extra one is optional)
-  D4   current   blinking = under 1 A, solid = 1 A or more, off = no current sensor
+  D4   voltage   fast blink = above 15.0 V, solid = 14.0 to 15.0 V, off = below 14.0 V
+  D12  current   off = below 0.5 A, blinking = 0.5 to 1 A (slower as current rises),
+                 solid = at the 1 A limit
 
 ARDUINO POWER
   USB, or a 5 V buck converter. One at a time, not both.
@@ -50,17 +55,36 @@ ARDUINO POWER
   Set the buck to 5.0 V with a multimeter BEFORE connecting it to the Arduino.
   Not from the L298N 5V terminal: at 16.8 V its regulator overheats.
   Check the 5V pin with a multimeter: about 5.0 V, never above 5.5 V.
-  If it changes, or you change supply, set VDIV in the sketch again.
+  If it changes, or you change supply, check the voltage reading again (see CHECKS).
+
+CHECKS  (Serial Monitor, 9600 baud)
+  At power-up the LEDs light one at a time: D4, D12, D13. The sketch then prints the
+  current sensor's zero point (ideal 511.5) and the battery voltage.
+  Every 0.5 s it prints:  V=  I=  PWM=  BT=  BATT=  and one of these:
+    READY          drive
+    WAIT-BT        no phone connected
+    RELEASE-DPAD   let go of the D-pad once
+    OVERCURRENT    above 2 A: motors rest for 2 s
+    STALL          held at the 1 A limit and too slow for 3 s: motors rest for 2 s
+  BATT=  OK, LOW (below 13.2 V: reduced speed), EMPTY (below 12.4 V: motors off until
+         reset) or NONE (no battery reading)
+  Voltage check: compare V= with a multimeter on the battery. If they differ, set
+         VOLT_CAL in the sketch to  old VOLT_CAL x multimeter / V=
+         The low-battery cut-off depends on this reading.
 
 FIXES
-  One side runs backwards  ->  swap that side's two motor wires on the L298N
+  UP spins the car         ->  change RIGHT_REVERSED in the sketch (1 to 0, or 0 to 1)
+  UP drives backward       ->  change both LEFT_REVERSED and RIGHT_REVERSED
   Left and right swapped   ->  swap the OUT1/OUT2 pair with the OUT3/OUT4 pair
-  Battery LED (D13) off    ->  battery switched off, or the A0 wire is loose
-  Current LED (D4) off     ->  ACS712 OUT, VCC or GND wire is loose; fix it, then reset
-  Still after reconnecting ->  normal: release the controls or tap a button once
-  Stops during spin turns  ->  stall limit too low: raise I_STALL in the sketch
+  D13 blinks fast          ->  see BATT= and the fault name in the Serial Monitor
+  "zero is off-centre"     ->  check ACS712 VCC, GND and OUT, then reset
+  I= stays near 0 driving  ->  ACS712 is not in the battery + line, or OUT is loose:
+                               the current protection is NOT working
+  Still after reconnecting ->  normal: release the D-pad once
+  Slow or STALL in spins   ->  current limit too low: raise CURRENT_SOFT_A and
+                               CURRENT_LIMIT_A, keep both below CURRENT_TRIP_A
 
 PINS
-  Used:  D2, D3, D7 (HC-10)   D5, D6, D8-D11 (L298N)   D4, D13 (LEDs)   A0, A1 (sensors)
-         D0, D1 (USB / Serial Monitor)
-  Free:  D12, A2-A5
+  Used:  D2, D3, D7 (HC-10)   D5, D6, D8-D11 (L298N)   D4, D12, D13 (LEDs)
+         A0, A1 (sensors)     D0, D1 (USB / Serial Monitor)
+  Free:  A2-A5
