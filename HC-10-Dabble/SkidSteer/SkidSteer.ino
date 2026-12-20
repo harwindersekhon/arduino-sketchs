@@ -1,0 +1,682 @@
+/*
+ * =====================================================================
+ *  Bluetooth RC Car  -  Dabble GamePad + HC-10 (BLE)
+ *  Arduino Uno + L298N + 4S 18650 pack (12.0 - 16.8 V)
+ *  Sensors: 25V voltage sensor module on A0, ACS712 20A module on A1
+ * =====================================================================
+ *  Controls (Dabble GamePad, digital mode)
+ *    UP / DOWN          -> forward / backward
+ *    LEFT / RIGHT       -> skid-steer spin on the spot
+ *    UP/DOWN + L/R      -> gentle arc turn (inner side slowed)
+ *    CROSS              -> instant stop
+ *
+ *  Smart drive
+ *    - Soft start / soft stop ramps (no current spikes, no wheel spin)
+ *    - Short pause at standstill before changing direction
+ *    - Current governor keeps motor current at or below 1.0 A
+ *    - Overcurrent trip (jam / short) and stall cut-off, then cool-down
+ *    - Battery compensation: same speed on a full or a tired pack
+ *    - Low-battery speed limit and deep-discharge cut-off (4S Li-ion)
+ *    - Bluetooth failsafe on the HC-10 STATE pin: car stops if link drops
+ *    - After any stop condition the D-pad must be released before the
+ *      car will move again (no surprise take-off)
+ *
+ *  Status LED  (D13): solid = ready | slow blink = waiting for phone |
+ *                     fast blink = fault or battery problem
+ *  Voltage LED (D4) : fast blink above 15.0 V | solid 14.0-15.0 V | off below
+ *  Current LED (D12): off below 0.50 A | fast blink at 0.50 A, slowing as
+ *                     current rises | solid at the 1.00 A limit
+ *  Serial Monitor (9600 baud) prints live voltage / current / PWM.
+ * =====================================================================
+ */
+
+#define CUSTOM_SETTINGS
+#define INCLUDE_GAMEPAD_MODULE
+#include <Dabble.h>
+
+/* ========= HC-10 BLUETOOTH ========= */
+#define BT_RX        2
+#define BT_TX        3
+#define BT_STATE     7      // HIGH while the phone is connected
+#define USE_BT_STATE 1      // 0 = ignore STATE pin (disables link-loss failsafe)
+
+/* ========= L298N ========= */
+// Motor A output (OUT1/OUT2) = LEFT side motors
+#define ENA 5
+#define IN1 8
+#define IN2 9
+
+// Motor B output (OUT3/OUT4) = RIGHT side motors
+#define ENB 6
+#define IN3 10
+#define IN4 11
+
+/* ========= MOTOR DIRECTION =========
+ * Motors on the two sides face opposite ways, so one side normally has
+ * to be flipped, otherwise UP spins the car on the spot (skid steer).
+ *   UP spins the car      -> flip one side (default: right side flipped)
+ *   UP drives backward    -> swap: LEFT_REVERSED 1, RIGHT_REVERSED 0
+ *   One side still wrong  -> flip just that side
+ */
+#define LEFT_REVERSED   0
+#define RIGHT_REVERSED  1
+
+/* ========= SENSORS ========= */
+#define VOLT_PIN     A0     // voltage sensor on the 4S pack
+#define CURRENT_PIN  A1     // current sensor in the motor supply line
+#define STATUS_LED   13     // on-board LED
+
+/* ========= SENSOR INDICATOR LEDS =========
+ * Wiring for each LED:
+ *   Arduino pin -> 220-330 ohm resistor -> LED long leg (+)
+ *   LED short leg (-) -> GND
+ */
+#define VOLT_LED        4      // battery voltage indicator
+#define CURR_LED        12     // motor current indicator
+#define VLED_BLINK_V    15.0   // above this: fast blink
+#define VLED_SOLID_V    14.0   // 14.0 V and above: solid, below: off
+#define VLED_HYST_V     0.05   // stops flicker when sitting on a threshold
+#define CLED_START_A    0.50   // from 500 mA: fast blink
+#define CLED_SOLID_A    1.00   // blink slows as current rises, solid at the 1 A limit
+#define CLED_FAST_MS    80     // on/off time at 0.50 A (~6 blinks/s)
+#define CLED_SLOW_MS    600    // on/off time just below 1.00 A (~1 blink/s)
+#define CLED_HYST_A     0.05
+#define CLED_HOLD_MS    500    // hold a peak this long so short spikes show
+#define FAST_BLINK_MS   100    // 5 blinks per second
+
+#define ADC_STEPS    1023.0 // 10-bit ADC, same convention as the module spec
+
+/* ---- Voltage sensor: 25V Voltage Detection Sensor Module (robu.in) ----
+ * Resistor divider, input reduced by a factor of 5. Max input 25 V.
+ * Pins:  S -> A0,  - -> GND  (DC input: red terminal + to pack +, - to pack -)
+ * Resolution at A0 : 5 V / 1023 = 0.00489 V per step
+ * Resolution at pack: 0.00489 V x 5  = 0.02445 V per step
+ * 4S pack: 12.0 V = 491 steps | 14.8 V = 605 | 16.8 V = 687 (A0 = 3.36 V)
+ * This reading depends on the real 5V rail, so measure the Uno 5V pin
+ * with a multimeter and enter it in ADC_REF_V for exact voltages.
+ */
+#define ADC_REF_V    5.00   // Uno 5V rail (fed from 5.00 V buck converter)
+#define VDIV_RATIO   5.00   // module divides by 5 (nominal)
+// Resistor tolerance makes the real ratio differ per module.
+// Calibrated: multimeter 15.66 V / displayed 16.58 V = 0.945
+// To re-trim: VOLT_CAL_new = VOLT_CAL_old x multimeter / displayed
+#define VOLT_CAL     0.945
+#define VOLTS_PER_STEP  (ADC_REF_V / ADC_STEPS * VDIV_RATIO * VOLT_CAL)
+
+/* ---- Current sensor: ACS712 20A Current Sensor Module (robu.in) ----
+ * Supply 4.5-5.5 V (use Uno 5V), range +/-20 A, sensitivity 100 mV/A.
+ * Output is ratiometric: zero point = Vcc/2 and sensitivity scales with Vcc,
+ * exactly like the ADC does, so Vcc cancels out:
+ *   amps = (ADC - zero) x (5 / 1023) / 0.100 = (ADC - zero) x 0.04888 A
+ * 1 ADC step = 48.9 mA | 1.00 A limit = 20.5 steps | 2.00 A trip = 40.9 steps
+ * Averaging 36 readings per tick smooths out the 1-step noise.
+ */
+#define ACS_V_PER_A     0.100  // 20A module: 100 mV/A at 5 V supply
+#define ACS_SUPPLY_V    5.0    // supply at which 100 mV/A is specified
+#define AMPS_PER_STEP   (ACS_SUPPLY_V / ADC_STEPS / ACS_V_PER_A)
+#define ACS_ZERO_TOL    40     // warn if zero is >40 steps (~2 A) from mid-scale
+
+/* ========= DRIVE TUNING ========= */
+#define MOTOR_SPEED       150   // cruise PWM at nominal pack voltage (0-255)
+#define TICK_MS           20    // control loop period (ms)
+#define RAMP_UP_STEP      4     // PWM added per tick   (0 -> 150 in ~0.75 s)
+#define RAMP_DOWN_STEP    10    // PWM removed per tick (150 -> 0 in ~0.3 s)
+#define REVERSE_PAUSE_MS  150   // rest at zero before changing direction
+#define SPIN_SPEED_PCT    70    // LEFT/RIGHT alone: spin speed, % of cruise
+#define ARC_INNER_PCT     40    // UP/DOWN + LEFT/RIGHT: inner side speed, %
+
+/* ========= CURRENT PROTECTION ========= */
+#define CURRENT_LIMIT_A   1.00  // governor holds current at or below this
+#define CURRENT_SOFT_A    0.85  // above this the car stops accelerating
+#define LIMIT_CUT_MIN     3     // PWM removed per tick when over the limit...
+#define LIMIT_CUT_GAIN    40    // ...plus this much per amp over the limit
+#define CURRENT_TRIP_A    2.00  // instant cut-off (jammed wheel / short)
+#define TRIP_TIME_MS      100   // must stay above trip level this long
+#define STALL_PWM_PCT     60    // held at the limit below 60% of asked speed...
+#define STALL_TIME_MS     3000  // ...for this long = stall -> cut-off
+#define COOLDOWN_MS       2000  // rest time after any cut-off
+
+/* ========= BATTERY (4S 18650) ========= */
+#define BATT_NOMINAL_V     14.8 // MOTOR_SPEED is tuned for this voltage
+#define L298_DROP_V        2.0  // voltage lost inside the L298N
+#define BATT_LOW_V         13.2 // 3.30 V/cell -> reduced speed
+#define BATT_LOW_CLEAR_V   13.5 // hysteresis to leave LOW state
+#define LOW_BATT_SPEED_PCT 60   // speed allowed on a low pack
+#define BATT_CUTOFF_V      12.4 // 3.10 V/cell -> motors off until reset
+#define BATT_CUTOFF_MS     3000 // must stay below cut-off this long
+#define BATT_ABSENT_V      6.0  // below this = no pack connected (USB only)
+
+/* ========= FILTERS / TIMING ========= */
+#define VOLT_FILTER   0.05      // slow filter: ignores sag spikes
+#define CURR_FILTER   0.30      // fast filter for the current governor
+#define BT_CONFIRM_MS 1200      // STATE HIGH this long = connected
+                                // (ignores the 500 ms blink while advertising)
+#define BT_LOST_MS    60        // STATE LOW this long = disconnected
+#define REPORT_MS     500       // Serial Monitor update rate
+
+/* ========= STATE ========= */
+enum BattState : uint8_t { BATT_OK, BATT_LOW, BATT_CRITICAL, BATT_ABSENT };
+enum FaultCode : uint8_t { FAULT_NONE, FAULT_OVERCURRENT, FAULT_STALL };
+
+float vBat        = 0;     // filtered pack voltage
+float iMotor      = 0;     // filtered motor current
+float iFast       = 0;     // unfiltered motor current (for hard trip)
+float currentZero = 512;   // ADC reading at 0 A (calibrated at boot)
+
+int    rampSpeed  = 0;     // signed PWM: + forward, - backward
+int8_t lastDir    = 0;     // last direction that moved
+bool   spinMode   = false; // true: rampSpeed is a spin (+ right, - left)
+int8_t steer      = 0;     // arc while driving: -1 left, +1 right
+unsigned long stoppedAt = 0;
+
+bool btConnected  = false;
+bool armed        = false; // false = wait for D-pad release
+
+uint8_t battState = BATT_OK;
+bool battLatched  = false;
+bool battBelow    = false;
+unsigned long battBelowSince = 0;
+
+uint8_t fault     = FAULT_NONE;
+bool faultActive  = false;
+unsigned long faultAt = 0;
+
+bool tripTiming   = false;
+bool stallTiming  = false;
+unsigned long tripSince  = 0;
+unsigned long stallSince = 0;
+
+unsigned long lastTick   = 0;
+unsigned long lastReport = 0;
+
+/* ================= SETUP ================= */
+void setup() {
+  Serial.begin(9600);
+
+  pinMode(ENA, OUTPUT);
+  pinMode(IN1, OUTPUT);
+  pinMode(IN2, OUTPUT);
+  pinMode(ENB, OUTPUT);
+  pinMode(IN3, OUTPUT);
+  pinMode(IN4, OUTPUT);
+  pinMode(BT_STATE, INPUT);
+  pinMode(STATUS_LED, OUTPUT);
+  pinMode(VOLT_LED, OUTPUT);
+  pinMode(CURR_LED, OUTPUT);
+
+  stopMotors();
+
+  ledSelfTest();                // shows which LED is on which pin
+
+  calibrateCurrentSensor();     // motors must be OFF during this
+  vBat = readBatteryV();        // seed the voltage filter
+
+  Dabble.begin(9600, BT_RX, BT_TX);
+
+  Serial.println(F("RC car ready"));
+  Serial.print(F("Current zero = "));
+  Serial.print(currentZero, 1);
+  Serial.println(F(" steps (ideal 511.5)"));
+  Serial.print(F("Battery = "));
+  Serial.print(vBat, 2);
+  Serial.println(F(" V"));
+}
+
+/* ================= LOOP ================= */
+void loop() {
+  Dabble.processInput();        // keep Bluetooth data flowing every pass
+
+  unsigned long now = millis();
+
+  if (now - lastTick >= TICK_MS) {
+    lastTick = now;
+    controlTick(now);
+    updateStatusLed(now);
+    updateSensorLeds(now);
+  }
+
+  if (now - lastReport >= REPORT_MS) {
+    lastReport = now;
+    printTelemetry();
+  }
+}
+
+/* ================= CONTROL (every 20 ms) ================= */
+void controlTick(unsigned long now) {
+  /* ---- 1. Sensors ---- */
+  vBat   += VOLT_FILTER * (readBatteryV() - vBat);
+  iFast   = readCurrentA();
+  iMotor += CURR_FILTER * (iFast - iMotor);
+
+  updateBluetooth(now);
+  updateBattery(now);
+
+  if (faultActive && now - faultAt >= COOLDOWN_MS) {
+    faultActive = false;
+    Serial.println(F("Cool-down done - release D-pad to drive"));
+  }
+
+  /* ---- 2. Driver input ---- */
+  int8_t wantDir  = 0;          // +1 forward, -1 backward
+  int8_t wantTurn = 0;          // +1 right,   -1 left
+  bool stopBtn = false;
+  if (btConnected) {
+    if (GamePad.isUpPressed())         wantDir  = 1;
+    else if (GamePad.isDownPressed())  wantDir  = -1;
+    if (GamePad.isRightPressed())      wantTurn = 1;
+    else if (GamePad.isLeftPressed())  wantTurn = -1;
+    stopBtn = GamePad.isCrossPressed();
+  }
+
+  /* ---- 3. Conditions that stop the car immediately ---- */
+  bool ready = btConnected && !faultActive &&
+               battState != BATT_CRITICAL && battState != BATT_ABSENT;
+
+  if (!ready) {
+    hardStop(now);
+    armed = false;              // must release D-pad once things are OK again
+    return;
+  }
+
+  if (!armed) {                 // ignore a button that was held during a stop
+    if (wantDir == 0 && wantTurn == 0) armed = true;
+    else { wantDir = 0; wantTurn = 0; }
+  }
+
+  if (stopBtn) {
+    hardStop(now);
+    return;
+  }
+
+  /* ---- 4. Current governor ---- */
+  bool accelOK = true;
+  if (iMotor > CURRENT_LIMIT_A) {
+    // Over the limit: back off in proportion to the overshoot
+    int cut = LIMIT_CUT_MIN + (int)((iMotor - CURRENT_LIMIT_A) * LIMIT_CUT_GAIN);
+    shrinkRamp(cut, now);
+    accelOK = false;
+  } else if (iMotor > CURRENT_SOFT_A) {
+    // Close to the limit: hold speed, don't push harder
+    accelOK = false;
+  }
+
+  /* ---- 5. Choose manoeuvre ---- */
+  // UP/DOWN (+ LEFT/RIGHT = gentle arc) take priority;
+  // LEFT/RIGHT alone = skid-steer spin on the spot
+  int  target;
+  bool wantSpin = spinMode;     // nothing pressed: keep mode while slowing down
+  if (wantDir != 0) {
+    wantSpin = false;
+    target   = wantDir * maxDrivePwm();
+    steer    = wantTurn;
+  } else if (wantTurn != 0) {
+    wantSpin = true;
+    target   = wantTurn * (int)((long)maxDrivePwm() * SPIN_SPEED_PCT / 100);
+    steer    = 0;
+  } else {
+    target   = 0;
+  }
+
+  // Switching between driving and spinning: stop, rest, then change mode
+  if (wantSpin != spinMode) {
+    if (rampSpeed == 0 && now - stoppedAt >= REVERSE_PAUSE_MS) {
+      spinMode = wantSpin;
+      lastDir  = 0;
+    } else {
+      target = 0;
+    }
+  }
+
+  /* ---- 6. Speed ramp ---- */
+  updateRamp(target, accelOK, now);
+
+  /* ---- 7. Protection ---- */
+  // Hard trip: very high current (jammed wheel, short)
+  if (iFast > CURRENT_TRIP_A) {
+    if (!tripTiming) { tripTiming = true; tripSince = now; }
+    else if (now - tripSince >= TRIP_TIME_MS) { triggerFault(FAULT_OVERCURRENT, now); return; }
+  } else {
+    tripTiming = false;
+  }
+
+  // Stall: governor holding speed far below what the driver asks for
+  bool stalled = (target != 0) && (iMotor >= CURRENT_SOFT_A) &&
+                 ((long)abs(rampSpeed) * 100 < (long)abs(target) * STALL_PWM_PCT);
+  if (stalled) {
+    if (!stallTiming) { stallTiming = true; stallSince = now; }
+    else if (now - stallSince >= STALL_TIME_MS) { triggerFault(FAULT_STALL, now); return; }
+  } else {
+    stallTiming = false;
+  }
+
+  /* ---- 8. Drive the motors ---- */
+  if (spinMode) {
+    if (rampSpeed > 0)      spinRight(rampSpeed);
+    else if (rampSpeed < 0) spinLeft(-rampSpeed);
+    else                    stopMotors();
+  } else {
+    int left  = rampSpeed;
+    int right = rampSpeed;
+    if (steer < 0) left  = (int)((long)left  * ARC_INNER_PCT / 100);   // arc left
+    if (steer > 0) right = (int)((long)right * ARC_INNER_PCT / 100);   // arc right
+    driveMotors(left, right);
+  }
+}
+
+/* ================= SPEED RAMP ================= */
+void updateRamp(int target, bool accelOK, unsigned long now) {
+  int prev = rampSpeed;
+
+  // Rest briefly at zero before reversing (protects gearbox and L298N)
+  if (rampSpeed == 0 && target != 0) {
+    int8_t dir = (target > 0) ? 1 : -1;
+    if (lastDir != 0 && dir != lastDir && now - stoppedAt < REVERSE_PAUSE_MS) return;
+  }
+
+  if (target > rampSpeed) {
+    bool slowing = (rampSpeed < 0);               // easing off while reversing
+    if (!slowing && !accelOK) return;             // current limit: hold speed
+    int next = rampSpeed + (slowing ? RAMP_DOWN_STEP : RAMP_UP_STEP);
+    if (slowing && next > 0) next = 0;            // always stop at zero first
+    rampSpeed = min(next, target);
+  } else if (target < rampSpeed) {
+    bool slowing = (rampSpeed > 0);               // easing off while going forward
+    if (!slowing && !accelOK) return;
+    int next = rampSpeed - (slowing ? RAMP_DOWN_STEP : RAMP_UP_STEP);
+    if (slowing && next < 0) next = 0;
+    rampSpeed = max(next, target);
+  }
+
+  if (rampSpeed != 0)  lastDir = (rampSpeed > 0) ? 1 : -1;
+  else if (prev != 0)  stoppedAt = now;
+}
+
+// Reduce speed toward zero without crossing it
+void shrinkRamp(int amount, unsigned long now) {
+  if (rampSpeed > 0)      rampSpeed = max(0, rampSpeed - amount);
+  else if (rampSpeed < 0) rampSpeed = min(0, rampSpeed + amount);
+  else return;
+  if (rampSpeed == 0) stoppedAt = now;
+}
+
+// Cruise PWM corrected for pack voltage, reduced on a low pack
+int maxDrivePwm() {
+  float headroom = vBat - L298_DROP_V;
+  if (headroom < 1.0) return 0;
+
+  float pwm = MOTOR_SPEED * (BATT_NOMINAL_V - L298_DROP_V) / headroom;
+  if (battState == BATT_LOW) pwm = pwm * LOW_BATT_SPEED_PCT / 100.0;
+  if (pwm > 255) pwm = 255;
+  return (int)(pwm + 0.5);
+}
+
+void hardStop(unsigned long now) {
+  if (rampSpeed != 0) stoppedAt = now;
+  rampSpeed   = 0;
+  tripTiming  = false;
+  stallTiming = false;
+  stopMotors();
+}
+
+void triggerFault(uint8_t code, unsigned long now) {
+  fault       = code;
+  faultActive = true;
+  faultAt     = now;
+  armed       = false;
+  hardStop(now);
+
+  Serial.print(F("FAULT: "));
+  printFault();
+  Serial.print(F(" at "));
+  Serial.print(iFast, 2);
+  Serial.println(F(" A - motors resting"));
+}
+
+/* ================= BLUETOOTH ================= */
+void updateBluetooth(unsigned long now) {
+#if USE_BT_STATE
+  static bool lastLevel = false;
+  static unsigned long levelSince = 0;
+
+  bool level = (digitalRead(BT_STATE) == HIGH);
+  if (level != lastLevel) {
+    lastLevel  = level;
+    levelSince = now;
+  }
+
+  bool was = btConnected;
+  if (level  && now - levelSince >= BT_CONFIRM_MS) btConnected = true;
+  if (!level && now - levelSince >= BT_LOST_MS)    btConnected = false;
+
+  if (btConnected != was) {
+    if (btConnected) Serial.println(F("Bluetooth connected"));
+    else             Serial.println(F("Bluetooth LOST - motors stopped"));
+  }
+#else
+  (void)now;
+  btConnected = true;
+#endif
+}
+
+/* ================= BATTERY ================= */
+void updateBattery(unsigned long now) {
+  uint8_t old = battState;
+
+  if (vBat < BATT_ABSENT_V) {
+    battState = BATT_ABSENT;
+    battBelow = false;
+  } else if (battLatched) {
+    battState = BATT_CRITICAL;
+  } else {
+    if (vBat < BATT_CUTOFF_V) {
+      if (!battBelow) { battBelow = true; battBelowSince = now; }
+      else if (now - battBelowSince >= BATT_CUTOFF_MS) battLatched = true;
+    } else {
+      battBelow = false;
+    }
+
+    if (battLatched)
+      battState = BATT_CRITICAL;
+    else if (vBat < BATT_LOW_V || (old == BATT_LOW && vBat < BATT_LOW_CLEAR_V))
+      battState = BATT_LOW;
+    else
+      battState = BATT_OK;
+  }
+
+  if (battState != old) {
+    Serial.print(F("Battery "));
+    printBatt();
+    Serial.print(F(" ("));
+    Serial.print(vBat, 2);
+    Serial.print(F(" V)"));
+    if (battState == BATT_LOW)      Serial.print(F(" - speed limited"));
+    if (battState == BATT_CRITICAL) Serial.print(F(" - motors off, recharge"));
+    Serial.println();
+  }
+}
+
+/* ================= SENSOR READING ================= */
+float readBatteryV() {
+  analogRead(VOLT_PIN);                         // settle ADC after channel switch
+  long sum = 0;
+  for (uint8_t i = 0; i < 32; i++) sum += analogRead(VOLT_PIN);   // ~3.6 ms, evens out supply ripple
+  return (sum / 32.0) * VOLTS_PER_STEP;         // 0.02445 V x VOLT_CAL per step
+}
+
+float readCurrentA() {
+  analogRead(CURRENT_PIN);                      // settle ADC after channel switch
+  long sum = 0;
+  for (uint8_t i = 0; i < 36; i++) sum += analogRead(CURRENT_PIN);  // ~4 ms = ~4 PWM cycles
+  return fabs((sum / 36.0 - currentZero) * AMPS_PER_STEP);           // 0.04888 A per step
+}
+
+void calibrateCurrentSensor() {
+  delay(200);                                   // let the supply settle
+  long sum = 0;
+  for (int i = 0; i < 500; i++) {
+    sum += analogRead(CURRENT_PIN);
+    delayMicroseconds(200);
+  }
+  currentZero = sum / 500.0;
+
+  // ACS712 zero should sit at Vcc/2 = 511.5 steps
+  if (fabs(currentZero - ADC_STEPS / 2.0) > ACS_ZERO_TOL) {
+    Serial.println(F("WARNING: current sensor zero is off-centre - check ACS712 wiring"));
+    Serial.println(F("         (VCC to 5V, GND to GND, OUT to A1, motors off at power-up)"));
+  }
+}
+
+/* ================= STATUS ================= */
+void updateStatusLed(unsigned long now) {
+  bool on;
+  if (faultActive || battState != BATT_OK) on = (now / 100) % 2;  // fast blink
+  else if (!btConnected)                   on = (now / 500) % 2;  // slow blink
+  else                                     on = true;             // solid
+  digitalWrite(STATUS_LED, on ? HIGH : LOW);
+}
+
+// Power-up check: each LED lights alone for 0.6 s, in this order
+void ledSelfTest() {
+  Serial.println(F("LED test: D4 voltage LED"));
+  digitalWrite(VOLT_LED, HIGH);
+  delay(600);
+  digitalWrite(VOLT_LED, LOW);
+
+  Serial.println(F("LED test: D12 current LED"));
+  digitalWrite(CURR_LED, HIGH);
+  delay(600);
+  digitalWrite(CURR_LED, LOW);
+
+  Serial.println(F("LED test: D13 status LED"));
+  digitalWrite(STATUS_LED, HIGH);
+  delay(600);
+  digitalWrite(STATUS_LED, LOW);
+}
+
+// Voltage LED: >15.0 V fast blink | 14.0-15.0 V solid | <14.0 V off
+// Current LED: >0.50 A fast blink (held 0.5 s so short spikes show) | else off
+void updateSensorLeds(unsigned long now) {
+  bool blinkPhase = (now / FAST_BLINK_MS) % 2;
+
+  /* ---- Voltage ---- */
+  static uint8_t vLevel = 0;               // 0 = off, 1 = solid, 2 = blink
+  float blinkAt = (vLevel == 2) ? VLED_BLINK_V - VLED_HYST_V : VLED_BLINK_V;
+  float solidAt = (vLevel >= 1) ? VLED_SOLID_V - VLED_HYST_V : VLED_SOLID_V;
+
+  if (vBat > blinkAt)       vLevel = 2;
+  else if (vBat >= solidAt) vLevel = 1;
+  else                      vLevel = 0;
+
+  bool vOn = (vLevel == 2) ? blinkPhase : (vLevel == 1);
+  digitalWrite(VOLT_LED, vOn ? HIGH : LOW);
+
+  /* ---- Current ---- */
+  // Peak hold so a short spike stays visible for CLED_HOLD_MS
+  static float shownI = 0;
+  static unsigned long peakAt = 0;
+  if (iMotor >= shownI)                   { shownI = iMotor; peakAt = now; }
+  else if (now - peakAt >= CLED_HOLD_MS)  shownI = iMotor;
+
+  static bool cActive = false;
+  float onAt = cActive ? CLED_START_A - CLED_HYST_A : CLED_START_A;
+  cActive = (shownI >= onAt);
+
+  static bool cOn = false;
+  static unsigned long cToggledAt = 0;
+  if (!cActive) {
+    cOn = false;                                   // below 500 mA: off
+  } else if (shownI >= CLED_SOLID_A) {
+    cOn = true;                                    // at the 1 A limit: solid
+  } else {
+    // 0.50 A -> 80 ms on/off ... 1.00 A -> 600 ms on/off
+    float frac = (shownI - CLED_START_A) / (CLED_SOLID_A - CLED_START_A);
+    if (frac < 0) frac = 0;
+    unsigned long halfPeriod = CLED_FAST_MS + (unsigned long)(frac * (CLED_SLOW_MS - CLED_FAST_MS));
+    if (now - cToggledAt >= halfPeriod) {
+      cOn = !cOn;
+      cToggledAt = now;
+    }
+  }
+  digitalWrite(CURR_LED, cOn ? HIGH : LOW);
+}
+
+void printTelemetry() {
+  Serial.print(F("V="));
+  Serial.print(vBat, 2);
+  Serial.print(F(" I="));
+  Serial.print(iMotor, 2);
+  Serial.print(F(" PWM="));
+  Serial.print(rampSpeed);
+  Serial.print(F(" BT="));
+  Serial.print(btConnected ? 1 : 0);
+  Serial.print(F(" BATT="));
+  printBatt();
+  Serial.print(' ');
+  if (faultActive)       printFault();
+  else if (!btConnected) Serial.print(F("WAIT-BT"));
+  else if (!armed)       Serial.print(F("RELEASE-DPAD"));
+  else                   Serial.print(F("READY"));
+  Serial.println();
+}
+
+void printBatt() {
+  switch (battState) {
+    case BATT_OK:       Serial.print(F("OK"));    break;
+    case BATT_LOW:      Serial.print(F("LOW"));   break;
+    case BATT_CRITICAL: Serial.print(F("EMPTY")); break;
+    default:            Serial.print(F("NONE"));  break;
+  }
+}
+
+void printFault() {
+  switch (fault) {
+    case FAULT_OVERCURRENT: Serial.print(F("OVERCURRENT")); break;
+    case FAULT_STALL:       Serial.print(F("STALL"));       break;
+    default:                Serial.print(F("NONE"));        break;
+  }
+}
+
+/* ================= MOTOR FUNCTIONS ================= */
+
+void moveForward(int speed) {
+  driveMotors(speed, speed);
+}
+
+void moveBackward(int speed) {
+  driveMotors(-speed, -speed);
+}
+
+void spinLeft(int speed) {          // left side back, right side forward
+  driveMotors(-speed, speed);
+}
+
+void spinRight(int speed) {         // left side forward, right side back
+  driveMotors(speed, -speed);
+}
+
+void stopMotors() {
+  driveMotors(0, 0);
+}
+
+// left / right: + = forward, - = backward, 0 = coast
+void driveMotors(int left, int right) {
+  driveSide(ENA, IN1, IN2, left,  LEFT_REVERSED);     // left  (OUT1/OUT2)
+  driveSide(ENB, IN3, IN4, right, RIGHT_REVERSED);    // right (OUT3/OUT4)
+}
+
+// One side of the car: + = forward, - = backward, 0 = coast
+void driveSide(uint8_t en, uint8_t inA, uint8_t inB, int speed, bool reversed) {
+  if (reversed) speed = -speed;
+
+  if (speed > 0) {
+    digitalWrite(inA, HIGH);
+    digitalWrite(inB, LOW);
+  } else if (speed < 0) {
+    digitalWrite(inA, LOW);
+    digitalWrite(inB, HIGH);
+  } else {
+    digitalWrite(inA, LOW);
+    digitalWrite(inB, LOW);
+  }
+  analogWrite(en, speed < 0 ? -speed : speed);
+}

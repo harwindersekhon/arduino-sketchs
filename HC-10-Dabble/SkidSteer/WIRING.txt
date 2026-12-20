@@ -1,0 +1,66 @@
+SkidSteer wiring: Arduino Uno, HC-10, L298N, ACS712-20A, 25V voltage sensor, 2 LEDs
+(pin numbers match SkidSteer.ino)
+
+POWER PATH (thick wire: it carries all the motor current)
+  Battery +  (4S BMS P+, after the switch)  ->  ACS712 screw terminal 1
+  ACS712 screw terminal 2                   ->  L298N +12V
+  Battery -  (4S BMS P-)                    ->  L298N GND
+  Arduino GND                               ->  L298N GND   (common ground: required)
+
+L298N
+  ENA   <-  D6     left speed   (remove the ENA jumper)
+  IN1   <-  D10
+  IN2   <-  D11
+  IN3   <-  D8
+  IN4   <-  D9
+  ENB   <-  D5     right speed  (remove the ENB jumper)
+  OUT1 + OUT2  ->  both left motors, in parallel
+  OUT3 + OUT4  ->  both right motors, in parallel
+  5V-EN jumper: leave fitted.  5V terminal: nothing connected.
+
+HC-10 Bluetooth
+  VCC    <-  Arduino 5V   (board with a regulator, marked 3.6-6V; a bare module is 3.3V only)
+  GND    <-  Arduino GND
+  TXD    ->  D2
+  RXD    <-  D3           (3.3 V input: best through a divider, D3 -> 1k -> RXD -> 2k -> GND)
+  STATE  ->  D7           (required: without it the car keeps driving if Bluetooth drops)
+
+ACS712-20A current sensor
+  Screw terminals  in the battery + line (see POWER PATH); either way round
+  VCC   <-  Arduino 5V
+  GND   <-  Arduino GND
+  OUT   ->  A1
+
+25V voltage sensor
+  VCC (screw)  <-  Battery +  (after the switch)
+  GND (screw)  <-  Battery -
+  S            ->  A0
+  -            ->  Arduino GND
+  +            not connected
+
+STATUS LEDS  (pin -> 220 ohm resistor -> LED long leg;  LED short leg -> GND)
+  D13  battery   blinking = good, solid = needs charging, off = no battery reading
+                 (the Uno's own LED is on D13 too, so an extra one is optional)
+  D4   current   blinking = under 1 A, solid = 1 A or more, off = no current sensor
+
+ARDUINO POWER
+  USB, or a 5 V buck converter. One at a time, not both.
+  Buck IN+   <-  Battery +  (after the switch)     Buck IN-   <-  Battery -
+  Buck OUT+  ->  Arduino 5V pin                    Buck OUT-  ->  Arduino GND
+  Set the buck to 5.0 V with a multimeter BEFORE connecting it to the Arduino.
+  Not from the L298N 5V terminal: at 16.8 V its regulator overheats.
+  Check the 5V pin with a multimeter: about 5.0 V, never above 5.5 V.
+  If it changes, or you change supply, set VDIV in the sketch again.
+
+FIXES
+  One side runs backwards  ->  swap that side's two motor wires on the L298N
+  Left and right swapped   ->  swap the OUT1/OUT2 pair with the OUT3/OUT4 pair
+  Battery LED (D13) off    ->  battery switched off, or the A0 wire is loose
+  Current LED (D4) off     ->  ACS712 OUT, VCC or GND wire is loose; fix it, then reset
+  Still after reconnecting ->  normal: release the controls or tap a button once
+  Stops during spin turns  ->  stall limit too low: raise I_STALL in the sketch
+
+PINS
+  Used:  D2, D3, D7 (HC-10)   D5, D6, D8-D11 (L298N)   D4, D13 (LEDs)   A0, A1 (sensors)
+         D0, D1 (USB / Serial Monitor)
+  Free:  D12, A2-A5
