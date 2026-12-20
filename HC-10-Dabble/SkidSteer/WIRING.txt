@@ -16,6 +16,9 @@ L298N
   ENB   <-  D6     right speed  (remove the ENB jumper)
   OUT1 + OUT2  ->  both left motors, in parallel
   OUT3 + OUT4  ->  both right motors, in parallel
+  Add 10k from ENA to GND and 10k from ENB to GND (not in the diagram). While the Uno
+  resets, its pins float and the L298N can run the motors on its own. No sketch can
+  prevent that; these two resistors do.
   5V-EN jumper: leave fitted.  5V terminal: nothing connected.
   Wired for the older sketch?  ENA/IN1/IN2 and ENB/IN3/IN4 have traded places.
 
@@ -54,6 +57,8 @@ ARDUINO POWER
   Buck IN+   <-  Battery +  (after the switch)     Buck IN-   <-  Battery -
   Buck OUT+  ->  Arduino 5V pin                    Buck OUT-  ->  Arduino GND
   Set the buck to 5.0 V with a multimeter BEFORE connecting it to the Arduino.
+  Add 470-1000 uF (10 V or more) across Arduino 5V and GND, and 100 nF + 100 uF across
+  the HC-10 VCC and GND, close to the pins (+ to 5V). They ride out motor spikes.
   Not from the L298N 5V terminal: at 16.8 V its regulator overheats.
   Check the 5V pin with a multimeter: about 5.0 V, never above 5.5 V.
   If it changes, or you change supply, check the voltage reading again (see CHECKS).
@@ -61,14 +66,15 @@ ARDUINO POWER
 CHECKS  (Serial Monitor, 9600 baud)
   At power-up the LEDs light one at a time: D4, D12, D13. The sketch then prints the
   current sensor's zero point (ideal 511.5) and the battery voltage.
-  Every 0.5 s it prints:  V=  I=  PWM=  BT=  BATT=  and one of these:
+  Every 0.5 s it prints:  V=  I=  PWM=  BT=  BATT=  BAD=  and one of these:
     READY          drive
     WAIT-BT        no phone connected
     RELEASE-DPAD   let go of the D-pad once
-    OVERCURRENT    above 4 A: motors rest for 2 s
-    STALL          held at the 3 A limit and too slow for 3 s: motors rest for 2 s
+    OVERCURRENT    above 1.5 A: motors rest for 2 s
+    STALL          held at the 0.9 A limit and too slow for 3 s: motors rest for 2 s
   BATT=  OK, LOW (below 13.2 V: reduced speed), EMPTY (below 12.4 V: motors off until
          reset) or NONE (no battery reading)
+  BAD=   damaged Bluetooth messages so far. Each one stops the car; press again.
   Voltage check: compare V= with a multimeter on the battery. If they differ, set
          VOLT_CAL in the sketch to  old VOLT_CAL x multimeter / V=
          The low-battery cut-off depends on this reading.
@@ -81,6 +87,10 @@ FIXES
   "zero is off-centre"     ->  check ACS712 VCC, GND and OUT, then reset
   I= stays near 0 driving  ->  ACS712 is not in the battery + line, or OUT is loose:
                                the current protection is NOT working
+  Resets while driving     ->  D4, D12, D13 light one at a time again = the Uno reset. Check
+                               the 5 V supply and fit the capacitors (ARDUINO POWER)
+  Stops after 3 s held     ->  safety limit for a lost "released" message: press again, or
+                               raise PAD_HOLD_MAX_MS
   Still after reconnecting ->  normal: release the D-pad once
   Slow or STALL in spins   ->  current limit too low: raise CURRENT_SOFT_A and
                                CURRENT_LIMIT_A, keep both below CURRENT_TRIP_A

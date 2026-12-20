@@ -9,15 +9,18 @@
  *    LEFT / RIGHT       -> skid-steer spin on the spot
  *    UP/DOWN + L/R      -> gentle arc turn (inner side slowed)
  *    CROSS              -> instant stop
+ *    Let go of the D-pad -> motors off at once (no ramp-down)
  *
  *  Smart drive
- *    - Soft start / soft stop ramps (no current spikes, no wheel spin)
+ *    - Soft start ramp (no current spikes, no wheel spin)
  *    - Short pause at standstill before changing direction
- *    - Current governor keeps motor current at or below 3.0 A
+ *    - Current governor keeps motor current around 0.9 A
  *    - Overcurrent trip (jam / short) and stall cut-off, then cool-down
  *    - Battery compensation: same speed on a full or a tired pack
  *    - Low-battery speed limit and deep-discharge cut-off (4S Li-ion)
  *    - Bluetooth failsafe on the HC-10 STATE pin: car stops if link drops
+ *    - Lost or damaged button message: car stops, press again to drive
+ *    - Watchdog: if the program ever hangs, the Uno restarts, motors off
  *    - After any stop condition the D-pad must be released before the
  *      car will move again (no surprise take-off)
  *
@@ -31,15 +34,29 @@
  * =====================================================================
  */
 
-#define CUSTOM_SETTINGS
-#define INCLUDE_GAMEPAD_MODULE
-#include <Dabble.h>
+// The Dabble library is deliberately not used: it keeps the last button
+// state forever if a "released" message is lost, and a damaged message makes
+// it write through a NULL pointer, which can crash the Uno with the motors on.
+// The small receiver in the BLUETOOTH GAMEPAD section replaces it.
+#include <SoftwareSerial.h>
+#include <avr/wdt.h>
 
 /* ========= HC-10 BLUETOOTH ========= */
 #define BT_RX        2
 #define BT_TX        3
 #define BT_STATE     7      // HIGH while the phone is connected
 #define USE_BT_STATE 1      // 0 = ignore STATE pin (disables link-loss failsafe)
+
+/* ========= BUTTON FAILSAFE =========
+ * If the app repeats its messages while a button is held, the sketch notices
+ * and stops the car PAD_REPEAT_TIMEOUT_MS after they cease. If the app only
+ * reports changes, a lost "released" message can't be seen directly, so one
+ * press drives for at most PAD_HOLD_MAX_MS; press again to continue.
+ */
+#define PAD_HOLD_MAX_MS        3000
+#define PAD_REPEAT_TIMEOUT_MS  400
+#define PAD_REPEAT_GAP_MS      150   // repeats this close together count
+#define FRAME_GAP_MS           100   // longer silence inside a message = damaged
 
 /* ========= L298N ========= */
 // Motor A output (OUT1/OUT2) = LEFT side motors
@@ -116,7 +133,7 @@ const uint16_t CLED_BLINK_MS[] = {
  * Output is ratiometric: zero point = Vcc/2 and sensitivity scales with Vcc,
  * exactly like the ADC does, so Vcc cancels out:
  *   amps = (ADC - zero) x (5 / 1023) / 0.100 = (ADC - zero) x 0.04888 A
- * 1 ADC step = 48.9 mA | 3.00 A limit = 61 steps | 4.00 A trip = 82 steps
+ * 1 ADC step = 48.9 mA | 0.90 A limit = 18 steps | 1.50 A trip = 31 steps
  * Averaging 36 readings per tick smooths out the 1-step noise.
  */
 #define ACS_V_PER_A     0.100  // 20A module: 100 mV/A at 5 V supply
@@ -125,27 +142,27 @@ const uint16_t CLED_BLINK_MS[] = {
 #define ACS_ZERO_TOL    40     // warn if zero is >40 steps (~2 A) from mid-scale
 
 /* ========= DRIVE TUNING ========= */
-#define MOTOR_SPEED       200   // cruise PWM at nominal pack voltage (0-255)
+#define MOTOR_SPEED       150   // cruise PWM at nominal pack voltage (0-255)
 #define TICK_MS           20    // control loop period (ms)
-#define RAMP_UP_STEP      4     // PWM added per tick   (0 -> 200 in ~1 s)
-#define RAMP_DOWN_STEP    10    // PWM removed per tick (200 -> 0 in ~0.4 s)
-#define REVERSE_PAUSE_MS  150   // rest at zero before changing direction
-#define SPIN_SPEED_PCT    100   // LEFT/RIGHT alone: spin speed, % of cruise
+#define RAMP_UP_STEP      3     // PWM added per tick   (0 -> 150 in ~1 s)
+#define RAMP_DOWN_STEP    10    // PWM removed per tick when the allowed speed drops
+#define REVERSE_PAUSE_MS  300   // rest at zero before changing direction
+#define SPIN_SPEED_PCT    70    // LEFT/RIGHT alone: spin speed, % of cruise
 #define ARC_INNER_PCT     40    // UP/DOWN + LEFT/RIGHT: inner side speed, %
 
 /* ========= CURRENT PROTECTION =========
- * L298N rating: 2 A continuous per side, 4 A total.
- * The sensor reads battery current for BOTH sides together. At cruise
- * PWM 200 the motors carry about 255/200 of that, so 3.0 A here is
- * roughly 1.9 A per side when the load is shared evenly.
+ * The electronics reset when the motors draw more than about 1 A, so the
+ * limits sit below that. The governor reacts in tens of milliseconds: it
+ * can't stop a shorter spike, only a solid 5 V supply can (see WIRING.txt).
+ * The sensor reads battery current for BOTH sides together.
  */
-#define CURRENT_LIMIT_A   3.00  // governor holds current at or below this
-#define CURRENT_SOFT_A    2.70  // above this the car stops accelerating
+#define CURRENT_LIMIT_A   0.90  // governor cuts speed above this
+#define CURRENT_SOFT_A    0.75  // above this the car stops accelerating
 #define LIMIT_CUT_MIN     3     // PWM removed per tick when over the limit...
-#define LIMIT_CUT_GAIN    40    // ...plus this much per amp over the limit
-#define CURRENT_TRIP_A    4.00  // instant cut-off (jammed wheel / short)
-#define TRIP_TIME_MS      100   // must stay above trip level this long
-#define STALL_PWM_PCT     60    // held at the limit below 60% of asked speed...
+#define LIMIT_CUT_GAIN    80    // ...plus this much per amp over the limit
+#define CURRENT_TRIP_A    1.50  // cut-off (jammed wheel / short)
+#define TRIP_TIME_MS      40    // must stay above trip level this long
+#define STALL_PWM_PCT     35    // held at the limit below 35% of asked speed...
 #define STALL_TIME_MS     3000  // ...for this long = stall -> cut-off
 #define COOLDOWN_MS       2000  // rest time after any cut-off
 
@@ -161,11 +178,18 @@ const uint16_t CLED_BLINK_MS[] = {
 
 /* ========= FILTERS / TIMING ========= */
 #define VOLT_FILTER   0.05      // slow filter: ignores sag spikes
-#define CURR_FILTER   0.30      // fast filter for the current governor
+#define CURR_FILTER   0.50      // fast filter for the current governor
 #define BT_CONFIRM_MS 1200      // STATE HIGH this long = connected
                                 // (ignores the 500 ms blink while advertising)
 #define BT_LOST_MS    60        // STATE LOW this long = disconnected
 #define REPORT_MS     500       // Serial Monitor update rate
+
+/* ========= DABBLE GAMEPAD BITS ========= */
+#define PAD_UP     0x01     // in padArrows
+#define PAD_DOWN   0x02
+#define PAD_LEFT   0x04
+#define PAD_RIGHT  0x08
+#define PAD_CROSS  0x10     // in padButtons
 
 /* ========= STATE ========= */
 enum BattState : uint8_t { BATT_OK, BATT_LOW, BATT_CRITICAL, BATT_ABSENT };
@@ -181,6 +205,14 @@ int8_t lastDir    = 0;     // last direction that moved
 bool   spinMode   = false; // true: rampSpeed is a spin (+ right, - left)
 int8_t steer      = 0;     // arc while driving: -1 left, +1 right
 unsigned long stoppedAt = 0;
+
+SoftwareSerial bt(BT_RX, BT_TX);
+
+uint8_t padButtons = 0;    // START, SELECT, TRIANGLE, CIRCLE, CROSS, SQUARE
+uint8_t padArrows  = 0;    // UP, DOWN, LEFT, RIGHT (0 = released)
+uint8_t padRepeats = 0;    // 3 = this app repeats messages while held
+unsigned long padAt = 0;   // when the last button message arrived
+unsigned int badFrames = 0;
 
 bool btConnected  = false;
 bool armed        = false; // false = wait for D-pad release
@@ -204,7 +236,8 @@ unsigned long lastReport = 0;
 
 /* ================= SETUP ================= */
 void setup() {
-  Serial.begin(9600);
+  MCUSR = 0;                    // a watchdog restart leaves the watchdog on
+  wdt_disable();
 
   pinMode(ENA, OUTPUT);
   pinMode(IN1, OUTPUT);
@@ -212,19 +245,22 @@ void setup() {
   pinMode(ENB, OUTPUT);
   pinMode(IN3, OUTPUT);
   pinMode(IN4, OUTPUT);
+  stopMotors();                 // before anything slow
+
+  Serial.begin(9600);
   pinMode(BT_STATE, INPUT);
   pinMode(STATUS_LED, OUTPUT);
   pinMode(VOLT_LED, OUTPUT);
   pinMode(CURR_LED, OUTPUT);
-
-  stopMotors();
 
   ledSelfTest();                // shows which LED is on which pin
 
   calibrateCurrentSensor();     // motors must be OFF during this
   vBat = readBatteryV();        // seed the voltage filter
 
-  Dabble.begin(9600, BT_RX, BT_TX);
+  bt.begin(9600);
+  const uint8_t hello[] = {0xFF, 0x00, 0x01, 0x00, 0x00};   // Dabble "are you there?"
+  sendToApp(hello, sizeof(hello));
 
   Serial.println(F("RC car ready"));
   Serial.print(F("Current zero = "));
@@ -233,11 +269,14 @@ void setup() {
   Serial.print(F("Battery = "));
   Serial.print(vBat, 2);
   Serial.println(F(" V"));
+
+  wdt_enable(WDTO_500MS);
 }
 
 /* ================= LOOP ================= */
 void loop() {
-  Dabble.processInput();        // keep Bluetooth data flowing every pass
+  wdt_reset();
+  readGamepad();                // keep Bluetooth data flowing every pass
 
   unsigned long now = millis();
 
@@ -274,11 +313,11 @@ void controlTick(unsigned long now) {
   int8_t wantTurn = 0;          // +1 right,   -1 left
   bool stopBtn = false;
   if (btConnected) {
-    if (GamePad.isUpPressed())         wantDir  = 1;
-    else if (GamePad.isDownPressed())  wantDir  = -1;
-    if (GamePad.isRightPressed())      wantTurn = 1;
-    else if (GamePad.isLeftPressed())  wantTurn = -1;
-    stopBtn = GamePad.isCrossPressed();
+    if (padArrows & PAD_UP)          wantDir  = 1;
+    else if (padArrows & PAD_DOWN)   wantDir  = -1;
+    if (padArrows & PAD_RIGHT)       wantTurn = 1;
+    else if (padArrows & PAD_LEFT)   wantTurn = -1;
+    stopBtn = padButtons & PAD_CROSS;
   }
 
   /* ---- 3. Conditions that stop the car immediately ---- */
@@ -296,7 +335,8 @@ void controlTick(unsigned long now) {
     else { wantDir = 0; wantTurn = 0; }
   }
 
-  if (stopBtn) {
+  // CROSS pressed, or D-pad released: motors off now, no ramp-down
+  if (stopBtn || (wantDir == 0 && wantTurn == 0)) {
     hardStop(now);
     return;
   }
@@ -317,17 +357,15 @@ void controlTick(unsigned long now) {
   // UP/DOWN (+ LEFT/RIGHT = gentle arc) take priority;
   // LEFT/RIGHT alone = skid-steer spin on the spot
   int  target;
-  bool wantSpin = spinMode;     // nothing pressed: keep mode while slowing down
+  bool wantSpin;
   if (wantDir != 0) {
     wantSpin = false;
     target   = wantDir * maxDrivePwm();
     steer    = wantTurn;
-  } else if (wantTurn != 0) {
+  } else {
     wantSpin = true;
     target   = wantTurn * (int)((long)maxDrivePwm() * SPIN_SPEED_PCT / 100);
     steer    = 0;
-  } else {
-    target   = 0;
   }
 
   // Switching between driving and spinning: stop, rest, then change mode
@@ -339,6 +377,9 @@ void controlTick(unsigned long now) {
       target = 0;
     }
   }
+
+  // The old direction's button is no longer held: cut power, then rest
+  if ((rampSpeed > 0 && target <= 0) || (rampSpeed < 0 && target >= 0)) hardStop(now);
 
   /* ---- 6. Speed ramp ---- */
   updateRamp(target, accelOK, now);
@@ -445,7 +486,135 @@ void triggerFault(uint8_t code, unsigned long now) {
   Serial.println(F(" A - motors resting"));
 }
 
-/* ================= BLUETOOTH ================= */
+/* ================= BLUETOOTH GAMEPAD =================
+ * Dabble message: FF, module, function, number of arguments,
+ *                 then length + data for each argument, then 00
+ * GamePad is module 1, function 1 = digital mode, one 2-byte argument.
+ * Anything unexpected counts as "all buttons released".
+ */
+enum RxState : uint8_t { RX_START, RX_MODULE, RX_FUNCTION, RX_ARGS, RX_LENGTH, RX_DATA, RX_END };
+uint8_t rxState = RX_START;
+
+void releasePad() {
+  padButtons = 0;
+  padArrows  = 0;
+}
+
+void badFrame() {
+  releasePad();                 // it may have been the "released" message
+  rxState = RX_START;
+  badFrames++;
+}
+
+void sendToApp(const uint8_t *data, uint8_t len) {
+  for (uint8_t i = 0; i < len; i++) {
+    bt.write(data[i]);
+    delay(2);                   // same pacing as the Dabble library
+  }
+}
+
+void readGamepad() {
+  static unsigned long lastByteAt = 0;
+
+  if (bt.overflow()) badFrame();
+
+  while (bt.available()) {
+    uint8_t b = bt.read();
+    lastByteAt = millis();
+    receiveByte(b);
+  }
+
+  unsigned long now = millis();
+  if (rxState != RX_START && now - lastByteAt > FRAME_GAP_MS) badFrame();
+
+  // No news for too long while an arrow is held
+  unsigned long limit = (padRepeats >= 3) ? PAD_REPEAT_TIMEOUT_MS : PAD_HOLD_MAX_MS;
+  if (padArrows && now - padAt > limit) {
+    releasePad();
+    Serial.println(F("No button update - stopped, press again"));
+  }
+}
+
+void receiveByte(uint8_t b) {
+  static uint8_t module, function, argsLeft, argCount, dataLeft, stored;
+  static uint8_t data[2];       // only the first two data bytes matter
+
+  switch (rxState) {
+    case RX_START:
+      if (b == 0xFF)   rxState = RX_MODULE;
+      else if (b != 0) badFrame();          // stray 00 is harmless padding
+      return;
+
+    case RX_MODULE:
+      if (b > 17) break;
+      module  = b;
+      rxState = RX_FUNCTION;
+      return;
+
+    case RX_FUNCTION:
+      function = b;
+      rxState  = RX_ARGS;
+      return;
+
+    case RX_ARGS:
+      argCount = argsLeft = b;
+      stored   = 0;
+      rxState  = b ? RX_LENGTH : RX_END;
+      return;
+
+    case RX_LENGTH:
+      dataLeft = b;
+      rxState  = b ? RX_DATA : RX_END;
+      return;
+
+    case RX_DATA:
+      if (stored < 2) data[stored] = b;
+      if (stored < 255) stored++;
+      if (--dataLeft == 0) rxState = --argsLeft ? RX_LENGTH : RX_END;
+      return;
+
+    case RX_END:
+      if (b != 0) break;
+      rxState = RX_START;
+      if (module == 0 && function == 3)     replyBoardId();
+      else if (module == 1)                 gamepadFrame(function, argCount, stored, data);
+      return;
+  }
+
+  badFrame();
+  if (b == 0xFF) rxState = RX_MODULE;       // already the next message
+}
+
+void gamepadFrame(uint8_t function, uint8_t argCount, uint8_t len, const uint8_t *data) {
+  if (function != 1) {          // joystick / tilt mode is not used for driving
+    releasePad();
+    return;
+  }
+  if (argCount != 1 || len != 2 || (data[0] & 0xC0) || (data[1] & 0xF0)) {
+    badFrame();
+    return;
+  }
+
+  unsigned long now = millis();
+  if (data[1] && data[1] == padArrows && data[0] == padButtons &&
+      now - padAt <= PAD_REPEAT_GAP_MS) {
+    if (padRepeats < 3) padRepeats++;
+  }
+  padButtons = data[0];
+  padArrows  = data[1];
+  padAt      = now;
+}
+
+// The app asks which board this is. Receiving is deaf while sending, so a
+// "released" message could be missed: stop the car first.
+void replyBoardId() {
+  const uint8_t reply[] = {0xFF, 0x00, 0x03, 0x01, 0x04, 0x03, 0x01, 0x05, 0x02, 0x00};  // Uno
+  releasePad();
+  hardStop(millis());
+  sendToApp(reply, sizeof(reply));
+}
+
+/* ================= BLUETOOTH LINK ================= */
 void updateBluetooth(unsigned long now) {
 #if USE_BT_STATE
   static bool lastLevel = false;
@@ -462,6 +631,8 @@ void updateBluetooth(unsigned long now) {
   if (!level && now - levelSince >= BT_LOST_MS)    btConnected = false;
 
   if (btConnected != was) {
+    releasePad();               // never carry a button over to a new connection
+    padRepeats = 0;
     if (btConnected) Serial.println(F("Bluetooth connected"));
     else             Serial.println(F("Bluetooth LOST - motors stopped"));
   }
@@ -631,6 +802,8 @@ void printTelemetry() {
   Serial.print(btConnected ? 1 : 0);
   Serial.print(F(" BATT="));
   printBatt();
+  Serial.print(F(" BAD="));
+  Serial.print(badFrames);
   Serial.print(' ');
   if (faultActive)       printFault();
   else if (!btConnected) Serial.print(F("WAIT-BT"));
