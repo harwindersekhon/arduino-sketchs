@@ -14,7 +14,7 @@
  *  Smart drive
  *    - Soft start ramp (no current spikes, no wheel spin)
  *    - Short pause at standstill before changing direction
- *    - Current governor keeps motor current around 0.9 A
+ *    - Current governor keeps motor current around 1.0 A
  *    - Overcurrent trip (jam / short) and stall cut-off, then cool-down
  *    - Battery compensation: same speed on a full or a tired pack
  *    - Low-battery speed limit and deep-discharge cut-off (4S Li-ion)
@@ -133,7 +133,7 @@ const uint16_t CLED_BLINK_MS[] = {
  * Output is ratiometric: zero point = Vcc/2 and sensitivity scales with Vcc,
  * exactly like the ADC does, so Vcc cancels out:
  *   amps = (ADC - zero) x (5 / 1023) / 0.100 = (ADC - zero) x 0.04888 A
- * 1 ADC step = 48.9 mA | 0.90 A limit = 18 steps | 1.50 A trip = 31 steps
+ * 1 ADC step = 48.9 mA | 1.04 A limit = 21 steps | 2.42 A trip = 50 steps
  * Averaging 36 readings per tick smooths out the 1-step noise.
  */
 #define ACS_V_PER_A     0.100  // 20A module: 100 mV/A at 5 V supply
@@ -142,25 +142,25 @@ const uint16_t CLED_BLINK_MS[] = {
 #define ACS_ZERO_TOL    40     // warn if zero is >40 steps (~2 A) from mid-scale
 
 /* ========= DRIVE TUNING ========= */
-#define MOTOR_SPEED       150   // cruise PWM at nominal pack voltage (0-255)
+#define MOTOR_SPEED       196   // cruise PWM at nominal pack voltage (0-255)
 #define TICK_MS           20    // control loop period (ms)
-#define RAMP_UP_STEP      3     // PWM added per tick   (0 -> 150 in ~1 s)
+#define RAMP_UP_STEP      3     // PWM added per tick   (0 -> 196 in ~1.3 s)
 #define RAMP_DOWN_STEP    10    // PWM removed per tick when the allowed speed drops
 #define REVERSE_PAUSE_MS  300   // rest at zero before changing direction
-#define SPIN_SPEED_PCT    70    // LEFT/RIGHT alone: spin speed, % of cruise
+#define SPIN_SPEED_PCT    80    // LEFT/RIGHT alone: spin speed, % of cruise
 #define ARC_INNER_PCT     40    // UP/DOWN + LEFT/RIGHT: inner side speed, %
 
 /* ========= CURRENT PROTECTION =========
- * The electronics reset when the motors draw more than about 1 A, so the
- * limits sit below that. The governor reacts in tens of milliseconds: it
+ * The electronics have reset when the motors drew more than about 1 A, so the
+ * governor holds the current close to that. The governor reacts in tens of milliseconds: it
  * can't stop a shorter spike, only a solid 5 V supply can (see WIRING.txt).
  * The sensor reads battery current for BOTH sides together.
  */
-#define CURRENT_LIMIT_A   0.90  // governor cuts speed above this
-#define CURRENT_SOFT_A    0.75  // above this the car stops accelerating
+#define CURRENT_LIMIT_A   1.04  // governor cuts speed above this
+#define CURRENT_SOFT_A    0.86  // above this the car stops accelerating
 #define LIMIT_CUT_MIN     3     // PWM removed per tick when over the limit...
 #define LIMIT_CUT_GAIN    80    // ...plus this much per amp over the limit
-#define CURRENT_TRIP_A    1.50  // cut-off (jammed wheel / short)
+#define CURRENT_TRIP_A    2.42  // cut-off (jammed wheel / short)
 #define TRIP_TIME_MS      40    // must stay above trip level this long
 #define STALL_PWM_PCT     35    // held at the limit below 35% of asked speed...
 #define STALL_TIME_MS     3000  // ...for this long = stall -> cut-off

@@ -70,8 +70,8 @@ CHECKS  (Serial Monitor, 9600 baud)
     READY          drive
     WAIT-BT        no phone connected
     RELEASE-DPAD   let go of the D-pad once
-    OVERCURRENT    above 1.5 A: motors rest for 2 s
-    STALL          held at the 0.9 A limit and too slow for 3 s: motors rest for 2 s
+    OVERCURRENT    above 2.42 A: motors rest for 2 s
+    STALL          held at the 1.04 A limit and too slow for 3 s: motors rest for 2 s
   BATT=  OK, LOW (below 13.2 V: reduced speed), EMPTY (below 12.4 V: motors off until
          reset) or NONE (no battery reading)
   BAD=   damaged Bluetooth messages so far. Each one stops the car; press again.
