@@ -13,7 +13,7 @@
  *  Smart drive
  *    - Soft start / soft stop ramps (no current spikes, no wheel spin)
  *    - Short pause at standstill before changing direction
- *    - Current governor keeps motor current at or below 1.0 A
+ *    - Current governor keeps motor current at or below 3.0 A
  *    - Overcurrent trip (jam / short) and stall cut-off, then cool-down
  *    - Battery compensation: same speed on a full or a tired pack
  *    - Low-battery speed limit and deep-discharge cut-off (4S Li-ion)
@@ -23,9 +23,10 @@
  *
  *  Status LED  (D13): solid = ready | slow blink = waiting for phone |
  *                     fast blink = fault or battery problem
- *  Voltage LED (D4) : fast blink above 15.0 V | solid 14.0-15.0 V | off below
- *  Current LED (D12): off below 0.50 A | fast blink at 0.50 A, slowing as
- *                     current rises | solid at the 1.00 A limit
+ *  Voltage LED (D4) : solid below 14.0 V | blinks above, faster = more voltage
+ *                     (off = no battery)
+ *  Current LED (D12): solid below 0.30 A | blinks above, one step faster for
+ *                     every extra 0.20 A up to 3 A
  *  Serial Monitor (9600 baud) prints live voltage / current / PWM.
  * =====================================================================
  */
@@ -73,16 +74,23 @@
  */
 #define VOLT_LED        4      // battery voltage indicator
 #define CURR_LED        12     // motor current indicator
-#define VLED_BLINK_V    15.0   // above this: fast blink
-#define VLED_SOLID_V    14.0   // 14.0 V and above: solid, below: off
-#define VLED_HYST_V     0.05   // stops flicker when sitting on a threshold
-#define CLED_START_A    0.50   // from 500 mA: fast blink
-#define CLED_SOLID_A    1.00   // blink slows as current rises, solid at the 1 A limit
-#define CLED_FAST_MS    80     // on/off time at 0.50 A (~6 blinks/s)
-#define CLED_SLOW_MS    600    // on/off time just below 1.00 A (~1 blink/s)
-#define CLED_HYST_A     0.05
+#define VLED_SOLID_V    14.0   // below this: solid, above: blinking
+#define VLED_FULL_V     16.8   // full 4S pack: fastest blink
+#define VLED_HYST_V     0.05   // stops flicker when sitting on the threshold
+#define VLED_SLOW_MS    600    // on/off time just above 14.0 V
+#define VLED_FAST_MS    80     // on/off time at 16.8 V
+
+#define CLED_SOLID_A    0.30   // below this: solid, above: blinking
+#define CLED_STEP_A     0.20   // blink gets one step faster per 200 mA
+#define CLED_HYST_A     0.05   // stops jumping between two steps
 #define CLED_HOLD_MS    500    // hold a peak this long so short spikes show
-#define FAST_BLINK_MS   100    // 5 blinks per second
+
+// LED on/off time (ms) per 200 mA step. Multiples of TICK_MS.
+// First entry = 0.30-0.50 A, last entry = 2.90 A and above.
+const uint16_t CLED_BLINK_MS[] = {
+  600, 520, 440, 380, 320, 280, 240, 200, 180, 160, 140, 120, 100, 80
+};
+#define CLED_STEPS (sizeof(CLED_BLINK_MS) / sizeof(CLED_BLINK_MS[0]))
 
 #define ADC_STEPS    1023.0 // 10-bit ADC, same convention as the module spec
 
@@ -108,7 +116,7 @@
  * Output is ratiometric: zero point = Vcc/2 and sensitivity scales with Vcc,
  * exactly like the ADC does, so Vcc cancels out:
  *   amps = (ADC - zero) x (5 / 1023) / 0.100 = (ADC - zero) x 0.04888 A
- * 1 ADC step = 48.9 mA | 1.00 A limit = 20.5 steps | 2.00 A trip = 40.9 steps
+ * 1 ADC step = 48.9 mA | 3.00 A limit = 61 steps | 4.00 A trip = 82 steps
  * Averaging 36 readings per tick smooths out the 1-step noise.
  */
 #define ACS_V_PER_A     0.100  // 20A module: 100 mV/A at 5 V supply
@@ -117,20 +125,25 @@
 #define ACS_ZERO_TOL    40     // warn if zero is >40 steps (~2 A) from mid-scale
 
 /* ========= DRIVE TUNING ========= */
-#define MOTOR_SPEED       150   // cruise PWM at nominal pack voltage (0-255)
+#define MOTOR_SPEED       200   // cruise PWM at nominal pack voltage (0-255)
 #define TICK_MS           20    // control loop period (ms)
-#define RAMP_UP_STEP      4     // PWM added per tick   (0 -> 150 in ~0.75 s)
-#define RAMP_DOWN_STEP    10    // PWM removed per tick (150 -> 0 in ~0.3 s)
+#define RAMP_UP_STEP      4     // PWM added per tick   (0 -> 200 in ~1 s)
+#define RAMP_DOWN_STEP    10    // PWM removed per tick (200 -> 0 in ~0.4 s)
 #define REVERSE_PAUSE_MS  150   // rest at zero before changing direction
-#define SPIN_SPEED_PCT    70    // LEFT/RIGHT alone: spin speed, % of cruise
+#define SPIN_SPEED_PCT    100   // LEFT/RIGHT alone: spin speed, % of cruise
 #define ARC_INNER_PCT     40    // UP/DOWN + LEFT/RIGHT: inner side speed, %
 
-/* ========= CURRENT PROTECTION ========= */
-#define CURRENT_LIMIT_A   1.00  // governor holds current at or below this
-#define CURRENT_SOFT_A    0.85  // above this the car stops accelerating
+/* ========= CURRENT PROTECTION =========
+ * L298N rating: 2 A continuous per side, 4 A total.
+ * The sensor reads battery current for BOTH sides together. At cruise
+ * PWM 200 the motors carry about 255/200 of that, so 3.0 A here is
+ * roughly 1.9 A per side when the load is shared evenly.
+ */
+#define CURRENT_LIMIT_A   3.00  // governor holds current at or below this
+#define CURRENT_SOFT_A    2.70  // above this the car stops accelerating
 #define LIMIT_CUT_MIN     3     // PWM removed per tick when over the limit...
 #define LIMIT_CUT_GAIN    40    // ...plus this much per amp over the limit
-#define CURRENT_TRIP_A    2.00  // instant cut-off (jammed wheel / short)
+#define CURRENT_TRIP_A    4.00  // instant cut-off (jammed wheel / short)
 #define TRIP_TIME_MS      100   // must stay above trip level this long
 #define STALL_PWM_PCT     60    // held at the limit below 60% of asked speed...
 #define STALL_TIME_MS     3000  // ...for this long = stall -> cut-off
@@ -553,21 +566,39 @@ void ledSelfTest() {
   digitalWrite(STATUS_LED, LOW);
 }
 
-// Voltage LED: >15.0 V fast blink | 14.0-15.0 V solid | <14.0 V off
-// Current LED: >0.50 A fast blink (held 0.5 s so short spikes show) | else off
+// Toggle an LED state every halfPeriod ms
+void blinkLed(bool &on, unsigned long &toggledAt, unsigned long halfPeriod, unsigned long now) {
+  if (now - toggledAt >= halfPeriod) {
+    on = !on;
+    toggledAt = now;
+  }
+}
+
+// 0 = solid (below 0.30 A), 1 = 0.30-0.50 A, 2 = 0.50-0.70 A ... CLED_STEPS
+uint8_t currentLevel(float amps) {
+  if (amps < CLED_SOLID_A) return 0;
+  float steps = (amps - CLED_SOLID_A) / CLED_STEP_A;
+  if (steps >= CLED_STEPS - 1) return CLED_STEPS;
+  return 1 + (uint8_t)steps;
+}
+
+// Voltage LED: solid below 14.0 V, then blinks faster with more voltage
+// Current LED: solid below 0.30 A, then blinks faster every 200 mA up to 3 A
 void updateSensorLeds(unsigned long now) {
-  bool blinkPhase = (now / FAST_BLINK_MS) % 2;
-
   /* ---- Voltage ---- */
-  static uint8_t vLevel = 0;               // 0 = off, 1 = solid, 2 = blink
-  float blinkAt = (vLevel == 2) ? VLED_BLINK_V - VLED_HYST_V : VLED_BLINK_V;
-  float solidAt = (vLevel >= 1) ? VLED_SOLID_V - VLED_HYST_V : VLED_SOLID_V;
+  static bool vOn = false, vBlink = false;
+  static unsigned long vToggledAt = 0;
+  vBlink = (vBat >= (vBlink ? VLED_SOLID_V - VLED_HYST_V : VLED_SOLID_V));
 
-  if (vBat > blinkAt)       vLevel = 2;
-  else if (vBat >= solidAt) vLevel = 1;
-  else                      vLevel = 0;
-
-  bool vOn = (vLevel == 2) ? blinkPhase : (vLevel == 1);
+  if (battState == BATT_ABSENT) {
+    vOn = false;                                   // no pack: off
+  } else if (!vBlink) {
+    vOn = true;                                    // below 14.0 V: solid
+  } else {
+    float frac = (vBat - VLED_SOLID_V) / (VLED_FULL_V - VLED_SOLID_V);
+    frac = constrain(frac, 0.0, 1.0);
+    blinkLed(vOn, vToggledAt, VLED_SLOW_MS - (unsigned long)(frac * (VLED_SLOW_MS - VLED_FAST_MS)), now);
+  }
   digitalWrite(VOLT_LED, vOn ? HIGH : LOW);
 
   /* ---- Current ---- */
@@ -577,26 +608,15 @@ void updateSensorLeds(unsigned long now) {
   if (iMotor >= shownI)                   { shownI = iMotor; peakAt = now; }
   else if (now - peakAt >= CLED_HOLD_MS)  shownI = iMotor;
 
-  static bool cActive = false;
-  float onAt = cActive ? CLED_START_A - CLED_HYST_A : CLED_START_A;
-  cActive = (shownI >= onAt);
+  static uint8_t cLevel = 0;
+  uint8_t level = currentLevel(shownI);
+  if (level < cLevel) level = currentLevel(shownI + CLED_HYST_A);
+  cLevel = level;
 
   static bool cOn = false;
   static unsigned long cToggledAt = 0;
-  if (!cActive) {
-    cOn = false;                                   // below 500 mA: off
-  } else if (shownI >= CLED_SOLID_A) {
-    cOn = true;                                    // at the 1 A limit: solid
-  } else {
-    // 0.50 A -> 80 ms on/off ... 1.00 A -> 600 ms on/off
-    float frac = (shownI - CLED_START_A) / (CLED_SOLID_A - CLED_START_A);
-    if (frac < 0) frac = 0;
-    unsigned long halfPeriod = CLED_FAST_MS + (unsigned long)(frac * (CLED_SLOW_MS - CLED_FAST_MS));
-    if (now - cToggledAt >= halfPeriod) {
-      cOn = !cOn;
-      cToggledAt = now;
-    }
-  }
+  if (cLevel == 0) cOn = true;                     // below 0.30 A: solid
+  else             blinkLed(cOn, cToggledAt, CLED_BLINK_MS[cLevel - 1], now);
   digitalWrite(CURR_LED, cOn ? HIGH : LOW);
 }
 

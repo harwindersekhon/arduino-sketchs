@@ -44,9 +44,10 @@ LEDS  (pin -> 220-330 ohm resistor -> LED long leg;  LED short leg -> GND)
   D13  status    solid = ready, slow blink = waiting for the phone,
                  fast blink = fault or battery problem
                  (the Uno's own LED is on D13 too, so an extra one is optional)
-  D4   voltage   fast blink = above 15.0 V, solid = 14.0 to 15.0 V, off = below 14.0 V
-  D12  current   off = below 0.5 A, blinking = 0.5 to 1 A (slower as current rises),
-                 solid = at the 1 A limit
+  D4   voltage   solid = below 14.0 V, blinking = above 14.0 V (faster = more voltage,
+                 fastest at 16.8 V), off = no battery
+  D12  current   solid = below 0.3 A, blinking = above 0.3 A (one step faster for every
+                 extra 0.2 A, fastest from 2.9 A)
 
 ARDUINO POWER
   USB, or a 5 V buck converter. One at a time, not both.
@@ -64,8 +65,8 @@ CHECKS  (Serial Monitor, 9600 baud)
     READY          drive
     WAIT-BT        no phone connected
     RELEASE-DPAD   let go of the D-pad once
-    OVERCURRENT    above 2 A: motors rest for 2 s
-    STALL          held at the 1 A limit and too slow for 3 s: motors rest for 2 s
+    OVERCURRENT    above 4 A: motors rest for 2 s
+    STALL          held at the 3 A limit and too slow for 3 s: motors rest for 2 s
   BATT=  OK, LOW (below 13.2 V: reduced speed), EMPTY (below 12.4 V: motors off until
          reset) or NONE (no battery reading)
   Voltage check: compare V= with a multimeter on the battery. If they differ, set
